@@ -5,18 +5,24 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.util.Collections
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Surface
 import com.example.carwithin.vendor.carlife.CarLifeLink
 import com.example.carwithin.vendor.media.H264Decoder
@@ -376,6 +382,7 @@ class ProjectionService : Service() {
         }
         vehicleBle = NinebotVehicleBle(this, ::record, ::vehicleNavigationChanged)
         vehicleBle.useSize(state.value.model)
+        if (automatic(state.value.model)) startAutoKick()
         p2p = P2pController(this, object : P2pController.Listener {
             override fun log(message: String) = record(message)
             override fun peers(peers: List<WifiP2pDevice>) = mutableState.update { it.copy(peers = peers) }
@@ -486,14 +493,144 @@ class ProjectionService : Service() {
     }
 
     private var autoBlocked = false
+    private var serviceDestroyed = false
+    /** 亿连旧 route 可能指向“仪表已经退出投屏”的死链路：置位后启动前必须重新探活。 */
+    private var easyConnRouteStale = false
+    /**
+     * 上一轮是「No route to host」死的：仪表已经离开那个 Wi-Fi Direct 组（或组已失效），
+     * 旧组必须拆掉重建，不能再沿用（日志 15:22 就是这样连着 4 次 10930 全失败）。
+     */
+    private var easyConnRouteLost = false
+    private var autoBleRounds = 0
+    private var autoCooldownUntil = 0L
+    private val autoCooldownMs = 60_000L
+    /** 两次自动连接尝试的最小间隔：一次尝试内部已经要 6s×3 的握手，再每 6 秒重来会一直刷、也耗电。 */
+    private val autoRetryGapMs = 60_000L
+    /** 连续失败后的退避上限：拉到 5 分钟一拍，长时间不在车边也不至于空转耗电。 */
+    private val autoRetryGapMaxMs = 300_000L
+    /**
+     * 按轮次退避：1→60s、2→120s、3→180s，之后 300s 封顶。
+     * 以前是「6 轮就永久暂停」，可熄火下车走人再回来是常态，暂停后就再也不会自己连上（12-30 14:52 就是这样）。
+     */
+    private fun autoRetryDelay(round: Int): Long =
+        (autoRetryGapMs * round.coerceIn(1, 5)).coerceAtMost(autoRetryGapMaxMs)
+    /** 连续这么多轮都连不上时不再永久暂停，只把间隔退避到 5 分钟一拍（见 autoRetryDelay）。 */
+    private val autoMaxRounds = 6
+    private var autoPausedForManual = false
+    private var autoNextAttemptAt = 0L
+    /**
+     * CarLife 已停、但仪表那条 P2P 组还留着（日志「亿连链路保留」）。
+     * 这段时间里蓝牙掉线**不能**把这条链路判死，否则保留等于白留（12-30 12:26:51 保留 → 6 秒后巡检重来）。
+     */
+    private var linkPreserved = false
+    /** 快速恢复前探 10930 的超时：仪表在旁边就是 30ms 的事，2 秒都没应答就是不在听。 */
+    private val PROBE_TIMEOUT_MS = 2_000L
     private var intentionallyDisconnected = false
     internal fun setAutomatic(enabled: Boolean) {
         intentionallyDisconnected = false
         autoBlocked = false
+        autoBleRounds = 0
+        autoCooldownUntil = 0L
+        autoPausedForManual = false
+        autoNextAttemptAt = 0L
+        autoKickRounds = 0
+        autoKickCooldownUntil = 0L
         settings.edit().putBoolean("auto_start_" + state.value.model.name, enabled).apply()
+        if (enabled) startAutoKick() else main.removeCallbacks(autoKick)
     }
 
-    internal fun automatic(model: InstrumentModel) = model.canProbe &&
+    /** 用户手动点连接时调用：解除自动连接因连续失败而设的暂停/冷却，轮次重新从 1 算。 */
+    internal fun clearAutoPause() {
+        autoPausedForManual = false
+        autoBleRounds = 0
+        autoNextAttemptAt = 0L
+        autoKickRounds = 0
+        autoKickCooldownUntil = 0L
+    }
+
+    // ---- 自动连接的常驻巡检：不依赖首页那个 2.5 秒轮询，App 退到后台/换页也能自己连上并投屏 ----
+    private val autoKickIntervalMs = 6_000L
+    private var autoKickRounds = 0
+    private var autoKickCooldownUntil = 0L
+    private val autoKick = object : Runnable {
+        override fun run() {
+            if (serviceDestroyed) return
+            main.postDelayed(this, autoKickIntervalMs)
+            val model = state.value.model
+            if (!automatic(model) || !model.usesEasyConnBle) {
+                autoKickRounds = 0
+                return
+            }
+            // 已经连着、正在连、正在投屏、正在扫描、或刚把链路保留下来，都不插入
+            if (state.value.connecting || route != null || easyConnBleLink != null || linkPreserved ||
+                output != null || source != null || easyConnBleScanner.state.value.scanning) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now < autoKickCooldownUntil) return
+            if (autoPausedForManual) return
+            // 和首页那条自动路径共用同一个节流窗口：失败后按轮次退避（60s→120s→180s→300s 封顶），
+            // 不再「6 轮就永久暂停」——熄火下车走人再回来是常态，暂停了就再也不会自己连上。
+            if (now < autoNextAttemptAt) return
+            autoKickRounds++
+            autoNextAttemptAt = now + autoRetryDelay(autoKickRounds)
+            val remembered = state.value.easyConnBleDevice
+            // 第 1、3 轮用记住的仪表；第 2 轮换成扫描，避免记住的是备用 MAC（DD:… / DC:… 双地址）连不上时死等
+            val rememberedOnly = remembered != null && autoKickRounds % 2 == 1
+            record("自动连接：后台巡检第 $autoKickRounds 轮（下一轮间隔 ${autoRetryDelay(autoKickRounds) / 1000} 秒），${if (rememberedOnly) "连接记住的 ${remembered!!.name}" else "扫描仪表蓝牙"}")
+            autoScanAndConnect(if (rememberedOnly) remembered else null)
+        }
+    }
+
+    private fun startAutoKick() {
+        main.removeCallbacks(autoKick)
+        main.postDelayed(autoKick, autoKickIntervalMs)
+    }
+
+    /**
+     * 自动找到仪表蓝牙并直接开始配网：优先用记住的设备，没有记住（或记住的连不上）就自己扫。
+     * 扫到 EC_ / EC- / EasyConn / KY / CARBIT 广播直接选中连接，不再等用户手点。
+     */
+    private fun autoScanAndConnect(known: EasyConnBleLink.Device?) {
+        if (known != null) {
+            connectEasyConnBle(known)
+            return
+        }
+        if (!EasyConnBleLink.hasPermissions(this, scan = true)) {
+            record("自动连接：缺少蓝牙扫描权限，无法自动找仪表")
+            return
+        }
+        easyConnBleScanner.start()
+        val started = android.os.SystemClock.elapsedRealtime()
+        val check = object : Runnable {
+            override fun run() {
+                if (serviceDestroyed) return
+                if (state.value.connecting || route != null || easyConnBleLink != null) {
+                    easyConnBleScanner.stop()
+                    return
+                }
+                val listed = easyConnBleScanner.state.value.devices
+                val picked = listed.firstOrNull { d ->
+                    d.name.startsWith("EC", true) || d.name.startsWith("KY", true) ||
+                        d.name.contains("EASYCONN", true) || d.name.contains("CARBIT", true)
+                } ?: listed.firstOrNull()
+                if (picked != null) {
+                    easyConnBleScanner.stop()
+                    record("自动连接：扫到 ${picked.name}（${picked.address}），直接开始建立连接")
+                    connectEasyConnBle(picked)
+                    return
+                }
+                if (android.os.SystemClock.elapsedRealtime() - started > 12_000L) {
+                    easyConnBleScanner.stop()
+                    record("自动连接：12 秒内没扫到仪表蓝牙，稍后再试")
+                    return
+                }
+                main.postDelayed(this, 700L)
+            }
+        }
+        main.postDelayed(check, 700L)
+    }
+
+    // 亿连蓝牙配网线（荣250 等）也允许自动：先连蓝牙建组，握手完成后再启动 CarLife。
+    internal fun automatic(model: InstrumentModel) = (model.canProbe || model.usesEasyConnBle) &&
         settings.getBoolean("auto_start_" + model.name, false)
 
     private fun boundPeer(model: InstrumentModel): Target? {
@@ -520,6 +657,35 @@ class ProjectionService : Service() {
     internal suspend fun instrumentReady(canInspect: Boolean): Boolean {
         val model = state.value.model
         if (!automatic(model) || source != null || output != null || state.value.connecting) return false
+        if (model.usesEasyConnBle) {
+            // 亿连线：先由手机连仪表蓝牙并完成 0x30/0x50 握手，建组成功后再让首页去启动 CarLife。
+            if (route != null) {
+                autoBleRounds = 0
+                autoCooldownUntil = 0L
+                autoPausedForManual = false
+                autoNextAttemptAt = 0L
+                autoBlocked = true
+                return true
+            }
+            if (autoBlocked) return false
+            val device = state.value.easyConnBleDevice
+            if (device == null) {
+                // 没记住仪表蓝牙也不要卡死：交给常驻巡检自己扫、自己连（扫到 EC_/EasyConn 广播就直接开始建网）
+                record("自动连接：没有记住亿连仪表蓝牙，交给自动扫描")
+                startAutoKick()
+                autoBlocked = true
+                return false
+            }
+            if (autoPausedForManual) return false
+            val now = android.os.SystemClock.elapsedRealtime()
+            // 两次尝试之间按轮次退避（60s→120s→180s→300s 封顶）：既不把蓝牙栈刷爆，也不会因为下车走人就永久放弃。
+            if (now < autoNextAttemptAt) return false
+            autoNextAttemptAt = now + autoRetryDelay(autoBleRounds + 1)
+            autoBleRounds++
+            record("自动连接：第 $autoBleRounds 轮，开始连接 ${device.name}")
+            connectEasyConnBle(device)
+            return false
+        }
         val current = route
         if (current == null) {
             if (autoBlocked) return false
@@ -613,6 +779,10 @@ class ProjectionService : Service() {
         if (state.value.model.supportsVehicleBle) vehicleBle.cancelPairing()
         disconnect()
         autoBlocked = false
+        autoBleRounds = 0
+        autoCooldownUntil = 0L
+        autoPausedForManual = false
+        autoNextAttemptAt = 0L
         if (state.value.model.usesEasyConnBle) easyConnBleScanner.stop()
         if (state.value.model.usesThinkerRide) thinkerRideScanner.clear()
         val mode = savedResolution(model, settings.getString(resolutionPreference(model), null))
@@ -671,6 +841,81 @@ class ProjectionService : Service() {
         }
     }
 
+    /**
+     * 亿连线快速恢复：CarLife 退出或本机重启后，只要仪表还在原来那个 Wi-Fi Direct 组里，
+     * 就直接用上次记住的仪表 IP 重建 route 并原地重开 10930/10922。
+     * 此时仪表已处于投屏会话中，不会再回应 0x52/0x53，重跑一遍蓝牙配网只会等 12 秒后失败。
+     */
+    private fun resumeEasyConnRoute(device: EasyConnBleLink.Device, onDone: (Boolean) -> Unit) {
+        val remoteIp = settings.getString("easyconn_remote_ip", null)
+        val manager = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        if (remoteIp == null || manager == null) {
+            onDone(false)
+            return
+        }
+        var answered = false
+        val timeout = Runnable {
+            if (!answered) {
+                answered = true
+                onDone(false)
+            }
+        }
+        main.postDelayed(timeout, 3_500L)
+        val channel = manager.initialize(this, main.looper, null)
+        manager.requestGroupInfo(channel) { group ->
+            if (answered) return@requestGroupInfo
+            answered = true
+            main.removeCallbacks(timeout)
+            val iface = group?.`interface`.orEmpty()
+            val clients = group?.clientList?.size ?: 0
+            if (route != null || iface.isEmpty() || clients <= 0) {
+                if (iface.isNotEmpty()) record("亿连链路快速恢复：组 $iface 内只有 $clients 个客户端，改走蓝牙配网")
+                onDone(false)
+                return@requestGroupInfo
+            }
+            val local = runCatching {
+                NetworkInterface.getByName(iface)?.let { ni ->
+                    Collections.list(ni.inetAddresses).filterIsInstance<Inet4Address>()
+                        .firstOrNull { !it.isLoopbackAddress }
+                }
+            }.getOrNull()
+            val remote = runCatching { InetAddress.getByName(remoteIp) as? Inet4Address }.getOrNull()
+            if (local == null || remote == null) {
+                onDone(false)
+                return@requestGroupInfo
+            }
+            val next = P2pController.Route(Target(device.name, device.address), iface, local, remote, null)
+            // 组里有仪表 ≠ 仪表还在听 10930：先探活（2 秒 TCP），探不通说明仪表已经退出投屏，必须重新配网
+            sender.execute {
+                val alive = runCatching {
+                    java.net.Socket().use { s ->
+                        s.connect(java.net.InetSocketAddress(remote, 10930), PROBE_TIMEOUT_MS.toInt())
+                        true
+                    }
+                }.getOrDefault(false)
+                main.post {
+                    if (serviceDestroyed) return@post
+                    if (!alive) {
+                        record("亿连链路快速恢复：仪表 10930 不应答（多半已退出投屏），改为重新配网")
+                        if (route === next) route = null
+                        easyConnRouteStale = false
+                        onDone(false)
+                        return@post
+                    }
+                    apRoute = false
+                    route = next
+                    easyConnRouteStale = false
+                    mutableState.update {
+                        it.copy(connected = true, connecting = false, connection = "已连接 ${device.name} (${remote.hostAddress})")
+                    }
+                    record("亿连链路快速恢复：沿用组 $iface ${local.hostAddress} → ${remote.hostAddress}（仪表在组内 $clients 个，10930 应答），跳过蓝牙配网")
+                    if (autoOutput) startOutput(false)
+                    onDone(true)
+                }
+            }
+        }
+    }
+
     internal fun connectEasyConnBle(device: EasyConnBleLink.Device) {
         if (!state.value.model.usesEasyConnBle || state.value.connecting || route != null) return
         easyConnBleScanner.stop()
@@ -685,6 +930,10 @@ class ProjectionService : Service() {
             }
         mutableState.update { it.copy(easyConnBleDevice = device, connecting = true, connected = false) }
         easyConnBleLink?.close()
+        // 上一次是 No route to host 死的：这一轮直接拆组重建，不再沿用那个已经没路由的组。
+        val forceRebuild = easyConnRouteLost
+        easyConnRouteLost = false
+        if (forceRebuild) record("亿连链路：上次路由已丢失，本轮直接重建 Wi-Fi Direct 组，不沿用旧组")
         lateinit var link: EasyConnBleLink
         link = EasyConnBleLink(
             model = state.value.model,
@@ -705,6 +954,15 @@ class ProjectionService : Service() {
                 }
                 apRoute = false
                 route = next
+                easyConnRouteStale = false
+                easyConnRouteLost = false
+                autoKickRounds = 0
+                autoKickCooldownUntil = 0L
+                autoBleRounds = 0
+                autoPausedForManual = false
+                autoNextAttemptAt = 0L
+                linkPreserved = false
+                settings.edit().putString("easyconn_remote_ip", next.remote().hostAddress).apply()
                 mutableState.update {
                     it.copy(
                         connected = true,
@@ -713,12 +971,31 @@ class ProjectionService : Service() {
                     )
                 }
                 if (autoOutput) startOutput(false)
+                // 建链完成后由 Service 自己拉起 CarLife，**不管 App 在不在前台、停在哪一页**。
+                // 原来这里要求 !activityVisible：只要 CarWithin 停在前台（比如停在「输出设置」页），
+                // 首页那条 pendingCarLifeStart 路径没跑、Service 又被这个条件挡住，就谁都不拉
+                //（12-30 18:00 那段就是仪表应答了、CarLife 始终没起来）。
+                // 900ms 后再查一次 carLifeRunning，避免和首页那条路径重复拉起。
+                if (!state.value.carLifeRunning &&
+                    (automatic(state.value.model) || state.value.pendingCarLifeStart)) {
+                    mutableState.update { it.copy(pendingCarLifeStart = true) }
+                    main.postDelayed({
+                        if (!serviceDestroyed && route === next && !state.value.carLifeRunning) backgroundLaunchCarLife()
+                    }, 900L)
+                }
             },
             onFailed = { reason ->
                 if (easyConnBleLink !== link) return@EasyConnBleLink
                 easyConnBleLink = null
                 stopOutput()
                 route = null
+                // 蓝牙断/连不上：投屏已经停掉，同时放开自动重试，让常驻巡检继续找仪表。
+                // 千万别在这里清零轮次：档位计数一清就永远停在第 1 轮，冷却/暂停全部失效（17:13–17:24 就是这个死循环）。
+                // 只推迟下一次尝试：失败后再等满 60 秒，别 6 秒一轮地反复握手。
+                easyConnRouteStale = false
+                autoBlocked = false
+                autoNextAttemptAt = android.os.SystemClock.elapsedRealtime() +
+                    autoRetryDelay((autoBleRounds + autoKickRounds).coerceAtLeast(1))
                 mutableState.update {
                     it.copy(
                         connected = false,
@@ -728,9 +1005,110 @@ class ProjectionService : Service() {
                     )
                 }
             },
+            forceRebuild = forceRebuild,
+            rememberedRemoteIp = settings.getString("easyconn_remote_ip", null),
+            onBluetoothLost = { reason ->
+                main.post { if (easyConnBleLink === link) handleBluetoothLost(link, reason) }
+            },
         )
         easyConnBleLink = link
         link.start()
+    }
+
+    /**
+     * 蓝牙通道两轮都恢复不了时的判断：先用 10930 探一下仪表 Wi-Fi 还在不在。
+     * 还在（status=8 只是 BLE supervision timeout）就保留投屏，慢节奏重连蓝牙；
+     * 真的走了/断电（10930 也不应答）才停止投屏 —— 这才是「人离开车就断」。
+     */
+    private fun handleBluetoothLost(link: EasyConnBleLink, reason: String) {
+        if (serviceDestroyed || easyConnBleLink !== link) return
+        val ip = settings.getString("easyconn_remote_ip", null)
+        if (ip == null || route == null) {
+            record("亿连 BLE：蓝牙 $reason，且没有可用的仪表链路，按断开处理")
+            link.forceFail("仪表蓝牙已断开（$reason），投屏已停止")
+            stopCarLifeAfterGone("蓝牙断开且无链路")
+            return
+        }
+        val projecting = source != null
+        sender.execute {
+            val alive = runCatching {
+                java.net.Socket().use { s ->
+                    s.connect(java.net.InetSocketAddress(ip, 10930), 1_500)
+                    true
+                }
+            }.getOrDefault(false)
+            main.post {
+                if (serviceDestroyed || easyConnBleLink !== link) return@post
+                if (!alive) {
+                    record("亿连 BLE：蓝牙 $reason，仪表 $ip:10930 也不应答，按离开处理并停止投屏")
+                    linkPreserved = false
+                    link.forceFail("仪表蓝牙已断开（$reason），投屏已停止")
+                    // 仪表真的走了：CarLife 也必须跟着停，否则它会继续挂在后台，
+                    // 反过来通过 prepareInstrument 触发一轮「重新配网」空转（12-30 18:00:29 就是这样）。
+                    stopCarLifeAfterGone("仪表已离开（10930 不应答）")
+                    return@post
+                }
+                if (projecting) {
+                    record("亿连 BLE：蓝牙 $reason，但仪表 $ip:10930 仍应答，保留投屏并继续重连蓝牙")
+                    mutableState.update { it.copy(connection = "蓝牙通道丢失，投屏保持（仪表 Wi-Fi 正常）") }
+                } else {
+                    // CarLife 已经停了、但那条组还留着（linkPreserved）：仪表 Wi-Fi 还在就别把 route 判死，
+                    // 否则保留的组会被 60 秒后的巡检当“没连上”重走一遍配网。
+                    record("亿连 BLE：蓝牙 $reason，但仪表 $ip:10930 仍应答（投屏已停），保留链路只重连蓝牙")
+                    mutableState.update { it.copy(connection = "仪表 Wi-Fi 仍在，链路保留（蓝牙重连中）") }
+                }
+                link.keepTryingBluetooth()
+            }
+        }
+    }
+
+    /** 首页把用户选中的车联组件记下来，后台自动连接时 Service 才知道该拉哪个。 */
+    internal fun rememberHost(host: LocalCarLifeHost?) {
+        settings.edit().putString("local_host", host?.name).apply()
+    }
+
+    private fun savedHost(): LocalCarLifeHost? {
+        val saved = settings.getString("local_host", null)
+        val available = LocalCarLifeHost.installed { name ->
+            runCatching { packageManager.getPackageInfo(name, 0) }.isSuccess
+        }
+        return LocalCarLifeHost.resolve(
+            saved?.let { name -> LocalCarLifeHost.entries.firstOrNull { it.name == name } },
+            available,
+        )
+    }
+
+    /**
+     * 后台自动拉起 CarLife：蓝牙扫到仪表 → 建组 → 链路就绪之后，不把 CarWithin 拿到前台，
+     * Service 直接把车联组件拉起来（`FLAG_ACTIVITY_NEW_TASK`）。
+     *
+     * Android 10 起后台起 Activity 被系统限制，HyperOS 还要额外给「后台弹出界面」
+     * （appops 10021，默认是「询问/忽略」）。没这个权限时拉起会被静默拦掉，
+     * 所以这里把结果写进日志，方便判断到底是拦了还是车联组件本身没起来。
+     */
+    private fun backgroundLaunchCarLife() {
+        if (serviceDestroyed) return
+        val live = state.value
+        if (live.carLifeRunning || source != null) return
+        if (route == null) return
+        val host = savedHost()
+        val overlays = Settings.canDrawOverlays(this)
+        record("自动连接：链路已就绪，后台拉起 ${host?.title ?: "车联组件"}（悬浮窗权限=${if (overlays) "有" else "无"}）")
+        if (!startCarLife(withInstrument = true, canReconnect = true, host = host)) return
+        if (host == null) {
+            record("自动连接：没找到可用的车联组件，请在 CarWithin 里手动打开 CarLife")
+            return
+        }
+        keepRunning()
+        host.launch(this, ::record)
+        main.postDelayed({
+            if (serviceDestroyed) return@postDelayed
+            if (!state.value.carLifeRunning) return@postDelayed
+            if (!state.value.pictureReady) {
+                // 车联组件没被拉到前台（多半是「后台弹出界面」被拒）：保持等待，用户一回到 CarWithin 就会继续
+                record("自动连接：车联组件可能没被系统允许在后台弹出；在系统设置里给 CarWithin 打开「后台弹出界面」后即可全自动")
+            }
+        }, 15_000L)
     }
 
     internal fun connect(device: WifiP2pDevice) {
@@ -755,6 +1133,7 @@ class ProjectionService : Service() {
     internal fun disconnect() {
         intentionallyDisconnected = route != null && !apRoute
         autoBlocked = true
+        linkPreserved = false
         inspection++
         selectedAp = null
         pendingVehicleTarget = null
@@ -1130,21 +1509,53 @@ class ProjectionService : Service() {
 
     private fun prepareInstrument(canReconnect: Boolean) {
         if (state.value.model.usesEasyConnBle) {
+            if (route != null && easyConnRouteStale) {
+                // 上一次会话是被仪表掐断的（SocketException）：这条 route 已经不能用了，
+                // 不能拿它直接 startOutput（否则就是 10930 三次失败 + “未知 H.264 封装”）。
+                record("亿连链路已失效（上次会话由仪表侧中断），重新验证链路")
+                route = null
+                easyConnRouteStale = false
+            }
             if (route != null) {
                 startOutput(false)
                 return
             }
             val saved = state.value.easyConnBleDevice
             val canBleReconnect = canReconnect && EasyConnBleLink.hasPermissions(this, scan = false)
+            if (saved != null && canBleReconnect && !state.value.connecting) {
+                // 这里原来是无条件直连，绕过了退避窗口：一失败就被别的路径 5~11 秒再撞一次墙
+                // （12-20 12:20:59–12:21:25 四次「已有其他 Wi-Fi Direct 连接」+ 12-30 14:51 三次超时连刷）。
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (autoPausedForManual || now < autoNextAttemptAt) {
+                    val wait = ((autoNextAttemptAt - now).coerceAtLeast(0L) + 999L) / 1000L
+                    val message = if (autoPausedForManual) {
+                        "自动连接已暂停，请手动连接或重开自动连接"
+                    } else {
+                        "等待自动重连仪表（约 $wait 秒后）"
+                    }
+                    mutableState.update { it.copy(output = message) }
+                    record("CarLife 自动输出 · $message")
+                    return
+                }
+                autoBleRounds++
+                autoNextAttemptAt = now + autoRetryDelay(autoBleRounds)
+                mutableState.update { it.copy(output = "正在恢复亿连链路…") }
+                resumeEasyConnRoute(saved) { resumed ->
+                    if (resumed) return@resumeEasyConnRoute
+                    val message = "正在自动通过蓝牙重连 ${saved.name}…"
+                    mutableState.update { it.copy(output = message) }
+                    record("CarLife 自动输出 · $message")
+                    connectEasyConnBle(saved)
+                }
+                return
+            }
             val message = when {
                 state.value.connecting -> "正在通过蓝牙与仪表建网…"
                 saved == null -> "请先在输出设置中扫描并连接亿连仪表蓝牙"
-                !canBleReconnect -> "请在输出设置中授权蓝牙与 Wi-Fi 权限后连接仪表"
-                else -> "正在自动通过蓝牙重连 ${saved.name}…"
+                else -> "请在输出设置中授权蓝牙与 Wi-Fi 权限后连接仪表"
             }
             mutableState.update { it.copy(output = message) }
             record("CarLife 自动输出 · $message")
-            if (saved != null && canBleReconnect && !state.value.connecting) connectEasyConnBle(saved)
             return
         }
         if (state.value.model.usesThinkerRide && state.value.thinkerRideDevice == null) {
@@ -1236,6 +1647,21 @@ class ProjectionService : Service() {
         else if (!state.value.outputRunning && profileAp.isActive) disconnect()
     }
 
+    /**
+     * 仪表确实走了（蓝牙断 + 10930 也不应答）时把 CarLife 一并停掉。
+     *
+     * 不这么做的话 CarLife 会一直挂在后台，它自己的「自动输出」路径还会反过来触发
+     * prepareInstrument → 重新配网，白跑 3×6 秒（12-30 18:00:27 判离开后，
+     * 18:00:29 又来了一轮「改为重新配网」，就是这个连锁）。
+     * 注意不能走 stopCarLife()：它会把 autoBlocked 置 true，自动重连就再也起不来了。
+     */
+    private fun stopCarLifeAfterGone(reason: String) {
+        val session = source ?: return
+        record("亿连链路结束：$reason，自动停止 CarLife")
+        mutableState.update { it.copy(pendingCarLifeStart = false) }
+        finishSource(session, "CarLife 已停止")
+    }
+
     private fun reportProblem(reason: String) {
         mutableState.update { it.copy(diagnostics = it.diagnostics.copy(failure = it.diagnostics.failure ?: reason)) }
     }
@@ -1254,9 +1680,16 @@ class ProjectionService : Service() {
         if (state.value.connecting) disconnect()
         if (!state.value.testPattern) {
             stopOutput()
-            if (easyConnBleLink != null || profileAp.isActive ||
-                state.value.model == InstrumentModel.ZONGSHEN_RC401 && apRoute) disconnect()
+            // 亿连线：CarLife 退出只是手机侧 App 结束，仪表通常还在原来那个投屏组里（组不变、IP 不变）。
+            // 这里保留 BLE 连接与 P2P 组，下次启动直接在现有 route 上重开 10930/10922，
+            // 不再跑一遍 0x30/0x50/0x52 —— 那时仪表已入组，不会回 0x53，白等 12 秒。
+            val keepEasyConnLink = state.value.model.usesEasyConnBle && route != null &&
+                easyConnBleLink != null && message == "CarLife 已停止"
+            if (!keepEasyConnLink && (easyConnBleLink != null || profileAp.isActive ||
+                state.value.model == InstrumentModel.ZONGSHEN_RC401 && apRoute)) disconnect()
             mutableState.update { it.copy(output = "投屏已停止", outputFailure = null) }
+            linkPreserved = keepEasyConnLink
+            if (keepEasyConnLink) record("亿连链路保留：仪表仍在投屏组 $route，下次启动原地重开 10930/10922")
         }
         session.close()
         mutableState.update { it.copy(carLifeRunning = false, pictureReady = false, fullAmapPending = false, source = message) }
@@ -1350,6 +1783,26 @@ class ProjectionService : Service() {
                 main.post {
                     if (output === session) {
                         val message = reason ?: failed ?: "仪表投屏会话已结束"
+                        // 亿连线：会话是被对端/系统掐断的，这条 route 就废了（仪表可能已经退出投屏），
+                        // 置为待验证，下次启动先探 10930，不再拿死链路硬连。
+                        if (state.value.model.usesEasyConnBle && route != null && message != "CarLife 已停止") {
+                            easyConnRouteStale = true
+                            // 会话被对端/系统掐断（SocketException / abort / read timeout）时不要空等外部轮询：
+                            // 日志 22:08:08 中断后愣是等了 10.5 秒才重建。这里直接探 10930 原地重建。
+                            val savedDevice = state.value.easyConnBleDevice
+                            if (autoOutput && savedDevice != null &&
+                                EasyConnBleLink.hasPermissions(this@ProjectionService, scan = false)) {
+                                main.postDelayed({
+                                    if (!serviceDestroyed && output == null && route != null && easyConnRouteStale) {
+                                        record("投屏会话中断，立即探活 10930 并原地重建")
+                                        prepareInstrument(canReconnectVehicleWifi)
+                                    }
+                                }, 300L)
+                            }
+                        }
+                        if (message.contains("No route to host") || message.contains("路由已丢失")) {
+                            easyConnRouteLost = true
+                        }
                         reportProblem(outputProblem(message))
                         stopOutput(message)
                         if (profileAp.isActive) disconnect()
@@ -1697,6 +2150,10 @@ class ProjectionService : Service() {
 
     private fun releaseForegroundIfIdle() {
         if (source == null && output == null && foreground) {
+            // 自动连接开着时绝不 stopSelf：服务一死 autoKick 就没了。
+            // 12-30 14:52:06 最后一次失败后到 15:01:03 整整 9 分钟一条日志都没有，
+            // 就是因为这里把服务停掉了（15:01 那轮又从「第 1/6 轮」重新开始，说明是全新实例）。
+            if (automatic(state.value.model) || linkPreserved || easyConnBleLink != null) return
             foreground = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -1704,6 +2161,8 @@ class ProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
+        main.removeCallbacks(autoKick)
         main.removeCallbacks(retryAntBattery)
         main.removeCallbacks(stopBatteryDiscoveryTask)
         thinkerRideScanner.stop()
@@ -2058,6 +2517,14 @@ class ProjectionService : Service() {
     companion object {
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
+
+        /** 首页是否在前台：前台时由 MainActivity 拉起车联组件，后台时由 Service 自己拉。 */
+        @Volatile
+        private var activityVisible = false
+
+        internal fun setActivityVisible(visible: Boolean) {
+            activityVisible = visible
+        }
     }
 }
 
