@@ -1912,7 +1912,7 @@ class MainActivity : ComponentActivity() {
                 Setting(Icons.Outlined.PlayArrow, Blue, "仪表应答后启动 CarLife",
                     subtitle = when {
                         state.model.usesEasyConnBle ->
-                            "前台后台都生效：自动连接已记住的亿连仪表，握手建组后自动启动 CarLife；蓝牙断且仪表 10930 不应答时自动停止 CarLife。手动停止后，可重新打开此开关。"
+                            "前台后台都生效，但只对已选定的那台亿连仪表起作用：连它蓝牙、握手建组后自动启动 CarLife；蓝牙断且仪表 10930 不应答时自动停止 CarLife。手动停止后自动重连暂停，重新打开此开关恢复。"
                         state.model == InstrumentModel.LIKEMOTO ->
                             "仅在首页前台生效：自动连接已记住的仪表，应答后启动 CarLife。手动停止后，可重新打开此开关。"
                         else -> "仅在首页前台生效。手动停止后，可重新打开此开关。"

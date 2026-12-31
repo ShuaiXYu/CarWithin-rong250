@@ -525,6 +525,8 @@ class ProjectionService : Service() {
     private var linkPreserved = false
     /** 快速恢复前探 10930 的超时：仪表在旁边就是 30ms 的事，2 秒都没应答就是不在听。 */
     private val PROBE_TIMEOUT_MS = 2_000L
+    /** 记住的仪表 IP 最多留半小时能当快速恢复用；再久就当“可能是别的车”，走配网重新确认。 */
+    private val RESUME_MAX_AGE_MS = 30 * 60_000L
     private var intentionallyDisconnected = false
     internal fun setAutomatic(enabled: Boolean) {
         intentionallyDisconnected = false
@@ -561,6 +563,19 @@ class ProjectionService : Service() {
                 autoKickRounds = 0
                 return
             }
+            // 用户主动停止、或刚关掉自动连接：排队中的巡检立刻作废，不许 6 秒后又把 CarLife 拉起来（PR #436 review 第 3 点）。
+            if (autoPausedForManual) return
+            // 只在「已开启且已绑定仪表」的车型上巡检：没绑定就既不扫也不建网，避免接管原厂应用或其他车辆。
+            val remembered = state.value.easyConnBleDevice
+            if (remembered == null) {
+                autoKickRounds = 0
+                return
+            }
+            if (!EasyConnBleLink.hasPermissions(this@ProjectionService, scan = false)) {
+                record("自动连接：蓝牙权限已撤销，后台巡检暂停（重新授权后自动恢复）")
+                autoKickRounds = 0
+                return
+            }
             // 已经连着、正在连、正在投屏、正在扫描、或刚把链路保留下来，都不插入
             if (state.value.connecting || route != null || easyConnBleLink != null || linkPreserved ||
                 output != null || source != null || easyConnBleScanner.state.value.scanning) return
@@ -572,11 +587,10 @@ class ProjectionService : Service() {
             if (now < autoNextAttemptAt) return
             autoKickRounds++
             autoNextAttemptAt = now + autoRetryDelay(autoKickRounds)
-            val remembered = state.value.easyConnBleDevice
-            // 第 1、3 轮用记住的仪表；第 2 轮换成扫描，避免记住的是备用 MAC（DD:… / DC:… 双地址）连不上时死等
-            val rememberedOnly = remembered != null && autoKickRounds % 2 == 1
-            record("自动连接：后台巡检第 $autoKickRounds 轮（下一轮间隔 ${autoRetryDelay(autoKickRounds) / 1000} 秒），${if (rememberedOnly) "连接记住的 ${remembered!!.name}" else "扫描仪表蓝牙"}")
-            autoScanAndConnect(if (rememberedOnly) remembered else null)
+            // 奇数轮连记住的地址；偶数轮允许扫描，但只接受同一台仪表的备用 MAC（见 autoScanAndConnect）。
+            val rememberedOnly = autoKickRounds % 2 == 1
+            record("自动连接：后台巡检第 $autoKickRounds 轮（下一轮间隔 ${autoRetryDelay(autoKickRounds) / 1000} 秒），${if (rememberedOnly) "连接记住的 ${remembered.name}" else "查已绑定仪表的备用地址"}")
+            autoScanAndConnect(remembered, allowScanFallback = !rememberedOnly)
         }
     }
 
@@ -586,11 +600,12 @@ class ProjectionService : Service() {
     }
 
     /**
-     * 自动找到仪表蓝牙并直接开始配网：优先用记住的设备，没有记住（或记住的连不上）就自己扫。
-     * 扫到 EC_ / EC- / EasyConn / KY / CARBIT 广播直接选中连接，不再等用户手点。
+     * 自动找到仪表蓝牙并直接开始配网。
+     * 只认「已绑定的那台仪表」：记住的设备优先；需要换备用 MAC 时，也只接受同一台仪表的地址
+     * （DD:…/DC:… 互换位），不再拿扫到的任意 EC_ 广播去建网（PR #436 review 第 3 点）。
      */
-    private fun autoScanAndConnect(known: EasyConnBleLink.Device?) {
-        if (known != null) {
+    private fun autoScanAndConnect(known: EasyConnBleLink.Device?, allowScanFallback: Boolean) {
+        if (known != null && !allowScanFallback) {
             connectEasyConnBle(known)
             return
         }
@@ -598,35 +613,52 @@ class ProjectionService : Service() {
             record("自动连接：缺少蓝牙扫描权限，无法自动找仪表")
             return
         }
+        val allowed = known?.let { allowedEasyConnAddresses(it) }
+        val allowedName = known?.name
         easyConnBleScanner.start()
         val started = android.os.SystemClock.elapsedRealtime()
         val check = object : Runnable {
             override fun run() {
                 if (serviceDestroyed) return
+                if (autoPausedForManual) {
+                    easyConnBleScanner.stop()
+                    return
+                }
                 if (state.value.connecting || route != null || easyConnBleLink != null) {
                     easyConnBleScanner.stop()
                     return
                 }
                 val listed = easyConnBleScanner.state.value.devices
                 val picked = listed.firstOrNull { d ->
-                    d.name.startsWith("EC", true) || d.name.startsWith("KY", true) ||
-                        d.name.contains("EASYCONN", true) || d.name.contains("CARBIT", true)
-                } ?: listed.firstOrNull()
+                    (allowed != null && d.address.uppercase() in allowed) ||
+                        (allowedName != null && d.name == allowedName)
+                }
                 if (picked != null) {
                     easyConnBleScanner.stop()
-                    record("自动连接：扫到 ${picked.name}（${picked.address}），直接开始建立连接")
+                    record("自动连接：扫到已绑定仪表的备用地址 ${picked.name}（${picked.address}），开始建立连接")
                     connectEasyConnBle(picked)
                     return
                 }
                 if (android.os.SystemClock.elapsedRealtime() - started > 12_000L) {
                     easyConnBleScanner.stop()
-                    record("自动连接：12 秒内没扫到仪表蓝牙，稍后再试")
+                    record("自动连接：12 秒内没扫到已绑定仪表的备用地址，稍后再试（不会接管其他蓝牙设备）")
                     return
                 }
                 main.postDelayed(this, 700L)
             }
         }
         main.postDelayed(check, 700L)
+    }
+
+    /** 已绑定仪表允许的地址：记住的那一个，以及亿连常见的 DD:…/DC:… 备用 MAC 互换位。 */
+    private fun allowedEasyConnAddresses(device: EasyConnBleLink.Device): Set<String> {
+        val base = device.address.uppercase()
+        val flipped = when {
+            base.startsWith("DD:") -> "DC:" + base.substring(3)
+            base.startsWith("DC:") -> "DD:" + base.substring(3)
+            else -> base
+        }
+        return setOf(base, flipped)
     }
 
     // 亿连蓝牙配网线（荣250 等）也允许自动：先连蓝牙建组，握手完成后再启动 CarLife。
@@ -670,9 +702,8 @@ class ProjectionService : Service() {
             if (autoBlocked) return false
             val device = state.value.easyConnBleDevice
             if (device == null) {
-                // 没记住仪表蓝牙也不要卡死：交给常驻巡检自己扫、自己连（扫到 EC_/EasyConn 广播就直接开始建网）
-                record("自动连接：没有记住亿连仪表蓝牙，交给自动扫描")
-                startAutoKick()
+                // 没绑定仪表就不自己扫、不自己建网：避免接管原厂应用或其他车辆的连接（PR #436 review 第 3 点）。
+                record("自动连接：尚未绑定亿连仪表蓝牙，请在「输出设置」里选定仪表后再开启自动连接")
                 autoBlocked = true
                 return false
             }
@@ -798,6 +829,12 @@ class ProjectionService : Service() {
         }
         vehicleBle.useSize(model)
         settings.edit().putString("model", model.name).putString("selected_preset",imported?.id).apply()
+        // 切车型/换预设：把排队里的巡检与重试一并取消，别让旧车型的定时任务落在新车型上（PR #436 review 第 3 点）。
+        main.removeCallbacks(autoKick)
+        autoKickRounds = 0
+        autoKickCooldownUntil = 0L
+        // 新车型自己开了自动连接就重新排巡检；没开就保持停摆，不继承上一车型的定时任务。
+        if (automatic(model)) startAutoKick()
     }
 
     internal fun eryaPorts(model: InstrumentModel): EryaPorts =
@@ -853,6 +890,21 @@ class ProjectionService : Service() {
             onDone(false)
             return
         }
+        // 目标确认 1：必须是已绑定的那台仪表，蓝牙地址不一致就不做快速恢复（换车、换仪表都必须重新走配网）。
+        val bound = settings.getString("easyconn_ble_address", null)
+        if (bound == null || !bound.equals(device.address, ignoreCase = true)) {
+            record("亿连链路快速恢复：本次仪表蓝牙 ${device.address} 与已绑定地址 ${bound ?: "（空）"} 不一致，不做快速恢复，改走蓝牙配网")
+            onDone(false)
+            return
+        }
+        // 目标确认 2：缓存 IP 要足够新，很久以前留下的地址很可能属于另一台车。
+        val savedAt = settings.getLong("easyconn_remote_ip_at", 0L)
+        val ageMs = System.currentTimeMillis() - savedAt
+        if (savedAt <= 0L || ageMs > RESUME_MAX_AGE_MS) {
+            record("亿连链路快速恢复：记住的 IP 已过期（约 ${ageMs / 60_000} 分钟前），改走蓝牙配网确认目标")
+            onDone(false)
+            return
+        }
         var answered = false
         val timeout = Runnable {
             if (!answered) {
@@ -868,6 +920,12 @@ class ProjectionService : Service() {
             main.removeCallbacks(timeout)
             val iface = group?.`interface`.orEmpty()
             val clients = group?.clientList?.size ?: 0
+            // 目标确认 3：这一组必须是本机自己当组主建出来的；只是别人组里的客户端时，缓存 IP 一定对不上。
+            if (group != null && !group.isGroupOwner) {
+                record("亿连链路快速恢复：当前 P2P 组 ${group.networkName} 不是本机建的，不做快速恢复")
+                onDone(false)
+                return@requestGroupInfo
+            }
             if (route != null || iface.isEmpty() || clients <= 0) {
                 if (iface.isNotEmpty()) record("亿连链路快速恢复：组 $iface 内只有 $clients 个客户端，改走蓝牙配网")
                 onDone(false)
@@ -881,6 +939,14 @@ class ProjectionService : Service() {
             }.getOrNull()
             val remote = runCatching { InetAddress.getByName(remoteIp) as? Inet4Address }.getOrNull()
             if (local == null || remote == null) {
+                onDone(false)
+                return@requestGroupInfo
+            }
+            // 目标确认 4：缓存 IP 必须落在本机组网段（/24），否则是别的车留下的地址。
+            val mine = local.address
+            val theirs = remote.address
+            if (mine.size < 4 || theirs.size < 4 || mine[0] != theirs[0] || mine[1] != theirs[1] || mine[2] != theirs[2]) {
+                record("亿连链路快速恢复：记住的 IP $remoteIp 不在本机组的 ${local.hostAddress}/24 网段，改走蓝牙配网确认目标")
                 onDone(false)
                 return@requestGroupInfo
             }
@@ -962,7 +1028,10 @@ class ProjectionService : Service() {
                 autoPausedForManual = false
                 autoNextAttemptAt = 0L
                 linkPreserved = false
-                settings.edit().putString("easyconn_remote_ip", next.remote().hostAddress).apply()
+                settings.edit()
+                    .putString("easyconn_remote_ip", next.remote().hostAddress)
+                    .putLong("easyconn_remote_ip_at", System.currentTimeMillis())
+                    .apply()
                 mutableState.update {
                     it.copy(
                         connected = true,
@@ -1642,6 +1711,10 @@ class ProjectionService : Service() {
     internal fun stopCarLife() {
         mutableState.update { it.copy(pendingCarLifeStart = false) }
         autoBlocked = true
+        // 用户主动停止 = 这一轮别再自己连回来：后台巡检与首页那条路径一起暂停，
+        // 排队里的定时任务也撤掉，直到用户重新打开「自动连接」开关（开关会把它清回 false）。
+        autoPausedForManual = true
+        main.removeCallbacks(autoKick)
         val session = source
         if (session != null) finishSource(session, "CarLife 已停止")
         else if (!state.value.outputRunning && profileAp.isActive) disconnect()
