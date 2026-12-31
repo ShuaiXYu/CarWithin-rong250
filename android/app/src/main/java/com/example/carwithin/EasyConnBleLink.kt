@@ -608,8 +608,9 @@ internal class EasyConnBleLink(
             if (!ours) {
                 val foreignSsid = existing.networkName.orEmpty()
                 val foreignClients = existing.clientList?.size ?: 0
+                val known = groupLease.knownNames().joinToString(",").ifEmpty { "无" }
                 // 未知组只提示：不接管、不拆除。自己上一次留下的组靠上面的持久化租约认领，不再靠猜。
-                onLog("亿连 P2P：发现不属于本应用的组 $foreignSsid（客户端 $foreignClients 个，GO=${existing.isGroupOwner}），只提示，不接管也不拆除")
+                onLog("亿连 P2P：发现不属于本应用的组 $foreignSsid（客户端 $foreignClients 个，GO=${existing.isGroupOwner}，口令${if (existing.passphrase.isNullOrEmpty()) "读不回" else "有"}，本应用记得的组：$known），只提示，不接管也不拆除")
                 fail("已有其他 Wi-Fi Direct 连接（$foreignSsid，客户端 $foreignClients 个），请先断开后重试")
                 return@requestGroupInfo
             }
@@ -619,6 +620,25 @@ internal class EasyConnBleLink(
             if (forceRebuild) {
                 // 上一轮是 No route to host（仪表已离开该组）死的：这个组留着只会再骗一次 0x53，直接拆掉重建。
                 onLog("亿连 P2P：上次会话路由已丢失（No route to host），不沿用旧组 $ssid，直接拆除重建")
+                groupCleanupRetries = 0
+                removeGroupThenRebuild()
+                return@requestGroupInfo
+            }
+            if (pwd.isEmpty()) {
+                // 组确实是本应用的（组名是我们落盘的随机串），但口令读不回来，没法下发给仪表。
+                // 仪表若已在组内（客户端 >0）且记住的 IP 同网段，就不用口令，直接用 IP 建链。
+                val joinedNow = (existing.clientList?.size ?: 0) > 0
+                val rememberedNow = rememberedRemoteIp
+                if (joinedNow && rememberedNow != null && sameSubnet24(findLocalIpv4(iface), rememberedNow)) {
+                    onLog("亿连 P2P：本应用旧组 $ssid 口令读不回来，但仪表已在组内且 IP $rememberedNow 同网段，直接建链")
+                    main.removeCallbacks(apInfoWatchdog)
+                    main.postDelayed({
+                        if (!closed && !routeDelivered) deliverRoute(rememberedNow)
+                    }, 400L)
+                    return@requestGroupInfo
+                }
+                // 否则只拆「自己的组」重建；别人的组在上面 !ours 分支已经放过，不会被碰。
+                onLog("亿连 P2P：本应用旧组 $ssid 的口令读不回来（ROM 隐藏），拆除自建组重建")
                 groupCleanupRetries = 0
                 removeGroupThenRebuild()
                 return@requestGroupInfo

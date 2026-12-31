@@ -42,12 +42,24 @@ internal class GroupLease(context: Context? = null) {
     }
 
     fun owns(ssid: String?, password: String?, device: String?): Boolean {
-        if (ssid.isNullOrBlank() || password.isNullOrBlank()) return false
+        if (ssid.isNullOrBlank()) return false
+        // 有些 ROM 从 requestGroupInfo 读不回组主口令（返回空串），此时靠「组名」认：
+        // 组名是本应用随机生成并落盘的串，不是靠 DIRECT-EC- 前缀猜。
+        if (password.isNullOrBlank()) return ownsByName(ssid, device)
         val digest = hash(password)
         if (created && name == ssid && secretHash == digest && (iface == null || device.isNullOrBlank() || iface == device)) {
             return true
         }
         return historical(ssid, digest, device)
+    }
+
+    /** 只按组名 + 接口核对，用于口令读不回来的 ROM。 */
+    fun ownsByName(ssid: String, device: String?): Boolean {
+        if (ssid.isBlank()) return false
+        if (created && name == ssid && (iface == null || device.isNullOrBlank() || iface == device)) return true
+        return parse().any { (savedName, _, savedIface) ->
+            savedName == ssid && (device.isNullOrBlank() || savedIface.isBlank() || savedIface == device)
+        }
     }
 
     /** 本应用建过、且没被删掉的组名集合，供界面/日志说明用。 */

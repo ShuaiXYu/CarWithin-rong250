@@ -900,7 +900,12 @@ class ProjectionService : Service() {
         // 目标确认 2：缓存 IP 要足够新，很久以前留下的地址很可能属于另一台车。
         val savedAt = settings.getLong("easyconn_remote_ip_at", 0L)
         val ageMs = System.currentTimeMillis() - savedAt
-        if (savedAt <= 0L || ageMs > RESUME_MAX_AGE_MS) {
+        if (savedAt <= 0L) {
+            record("亿连链路快速恢复：记住的 IP 没有时间戳（旧版本遗留），改走蓝牙配网确认目标")
+            onDone(false)
+            return
+        }
+        if (ageMs > RESUME_MAX_AGE_MS) {
             record("亿连链路快速恢复：记住的 IP 已过期（约 ${ageMs / 60_000} 分钟前），改走蓝牙配网确认目标")
             onDone(false)
             return
