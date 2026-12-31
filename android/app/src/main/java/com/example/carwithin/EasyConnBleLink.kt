@@ -168,7 +168,8 @@ internal class EasyConnBleLink(
     private var buildNetRetryPending = false
     private var p2pStarted = false
     private var apInfoSent = false
-    private val groupLease = GroupLease()
+    // 传 context：租约要落盘，重启后才能认出「上一次自己留下的组」，不再靠 DIRECT-EC- 前缀猜。
+    private val groupLease = GroupLease(context)
     private var busyRetries = 0
     private var handshakeAccepted = false
     private var groupCleanupRetries = 0
@@ -183,8 +184,6 @@ internal class EasyConnBleLink(
     private var localIp: Inet4Address? = null
     private var apInfoResends = 0
     private var apRebuilds = 0
-    /** 碰到不属于本应用的 Wi-Fi Direct 组时，自动清理残留组（无客户端）的次数上限。 */
-    private var foreignGroupCleanups = 0
     private var lastApSsid: String? = null
     private var lastApPwd: String? = null
 
@@ -601,24 +600,16 @@ internal class EasyConnBleLink(
                 createGroupInternal()
                 return@requestGroupInfo
             }
-            // 上一次会话留下的组（本应用建的都是 DIRECT-EC-xxxx）不是“其他连接”。
+            // 只认「本应用自己建的组」：内存租约 + 重启后落盘的历史租约。
+            // 不能因为组名像 DIRECT-EC- 就认领 —— 手机作为客户端时也可能看到空的 clientList，
+            // 据此拆除会打断原厂应用或其他车辆的连接（PR #436 review 第 1 点）。
             val ours = existing.isGroupOwner &&
-                (existing.networkName.orEmpty().startsWith("DIRECT-EC-") ||
-                    groupLease.owns(existing.networkName, existing.passphrase, existing.`interface`))
+                groupLease.owns(existing.networkName, existing.passphrase, existing.`interface`)
             if (!ours) {
                 val foreignSsid = existing.networkName.orEmpty()
                 val foreignClients = existing.clientList?.size ?: 0
-                onLog("亿连 P2P：发现不属于本应用的组 $foreignSsid（客户端 $foreignClients 个，GO=${existing.isGroupOwner}）")
-                // 组里没有客户端 = 上一次会话留下的残留组。12-30 12:20–12:21 就是被这种组挡住，
-                // 每 5~11 秒直接 fail 一次、永远不往前走。这里先自动拆掉再重建。
-                // 有客户端说明别的东西（例如 CarWith 自己）正在用这条组，拆了会把人家打断，只能提示用户。
-                if (foreignClients == 0 && foreignGroupCleanups < 2) {
-                    foreignGroupCleanups++
-                    onLog("亿连 P2P：该组没有客户端，判定为残留组，自动拆除后重建（第 $foreignGroupCleanups 次）")
-                    groupCleanupRetries = 0
-                    removeGroupThenRebuild()
-                    return@requestGroupInfo
-                }
+                // 未知组只提示：不接管、不拆除。自己上一次留下的组靠上面的持久化租约认领，不再靠猜。
+                onLog("亿连 P2P：发现不属于本应用的组 $foreignSsid（客户端 $foreignClients 个，GO=${existing.isGroupOwner}），只提示，不接管也不拆除")
                 fail("已有其他 Wi-Fi Direct 连接（$foreignSsid，客户端 $foreignClients 个），请先断开后重试")
                 return@requestGroupInfo
             }
@@ -638,17 +629,20 @@ internal class EasyConnBleLink(
                 onLog("亿连 P2P：沿用上次会话的组 $ssid（iface=$iface，客户端 ${existing.clientList?.size ?: 0} 个），不拆除，直接下发 (0x52)")
                 groupLease.created(ssid, pwd)
                 onGroupUpdated(existing)
-                // 组里已经有客户端 = 仪表早就入组了，它根本不会再回 0x53（0x53 只是建网应答）。
-                // 18:00 那几轮就是这么白等 12 秒、然后去拆组被 BUSY 挡死。这里直接用记住的 IP 建链路。
+                // 组里已经有客户端，但「有客户端」≠「就是上次那台仪表」：记住的 IP 必须落在这个组的网段里才算。
+                // 18:00 那几轮白等 12 秒、然后去拆组被 BUSY 挡死；这里只用能证实的同一台仪表，否则照常下发 AP 信息等 0x53。
                 val joined = (existing.clientList?.size ?: 0) > 0
                 val remembered = rememberedRemoteIp
-                if (joined && remembered != null) {
-                    onLog("亿连 P2P：旧组里已有仪表且记得它的 IP $remembered，跳过 0x53 直接建链路")
+                if (joined && remembered != null && sameSubnet24(findLocalIpv4(iface), remembered)) {
+                    onLog("亿连 P2P：旧组里已有仪表且记住的 IP $remembered 与本机组同网段，跳过 0x53 直接建链路")
                     main.removeCallbacks(apInfoWatchdog)
                     main.postDelayed({
                         if (!closed && !routeDelivered) deliverRoute(remembered)
                     }, 400L)
                     return@requestGroupInfo
+                }
+                if (joined && remembered != null) {
+                    onLog("亿连 P2P：旧组里有客户端，但记住的 IP $remembered 不在本机组网段或已过期，不跳 0x53，按正常配网确认目标")
                 }
                 main.postDelayed({
                     if (!closed && !apInfoSent) {
@@ -893,6 +887,19 @@ internal class EasyConnBleLink(
             .firstOrNull { !it.isLoopbackAddress }
     }.getOrNull()
 
+    /**
+     * 记住的仪表 IP 必须落在本机组网段（/24）里，才能当「同一台仪表」用。
+     * 换车后旧缓存 IP 属于另一台仪表，靠这一条就过不去（PR #436 review 第 2 点）。
+     */
+    private fun sameSubnet24(local: Inet4Address?, remote: String): Boolean {
+        val remoteV4 = runCatching { InetAddress.getByName(remote) as? Inet4Address }.getOrNull() ?: return false
+        val mine = local?.address ?: return false
+        val other = remoteV4.address
+        if (mine.size < 4 || other.size < 4) return false
+        if (mine[0] != other[0] || mine[1] != other[1] || mine[2] != other[2]) return false
+        return remoteV4 != local
+    }
+
     private fun findP2pNetwork(iface: String): Network? {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
         @Suppress("DEPRECATION")
@@ -1023,13 +1030,7 @@ internal class EasyConnBleLink(
                     runCatching {
                         manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
                             override fun onSuccess() = finish()
-                            override fun onFailure(reason: Int) {
-                                if (!finished && model == InstrumentModel.RONG250) {
-                                    failedCleanup.remember(device.address, groupLease)
-                                    main.postDelayed({ failedCleanup.clear(groupLease) }, 60_000)
-                                }
-                                finish()
-                            }
+                            override fun onFailure(reason: Int) = finish()
                         })
                     }.onFailure { finish() }
                 }
@@ -1038,7 +1039,6 @@ internal class EasyConnBleLink(
     }
 
     companion object {
-        private val failedCleanup = FailedGroupCleanup()
         private const val MAX_CONNECT_ATTEMPTS = 3
 
         /** 投屏后蓝牙掉线最多静默重连几次，超过即判定「仪表已断开」并停止投屏。 */
