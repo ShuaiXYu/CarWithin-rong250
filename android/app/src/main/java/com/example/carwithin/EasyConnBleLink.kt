@@ -74,6 +74,10 @@ internal class EasyConnBleLink(
     data class Device(val address: String, val name: String)
     data class ScanState(val devices: List<Device> = emptyList(), val status: String = "", val scanning: Boolean = false)
 
+    /** 进程内自增的实例号，只用于日志：看得出是不是有两条链路同时在配网。 */
+    private val myId: Int = nextInstanceId.getAndIncrement()
+    private fun instanceId(): Int = myId
+
     class Scanner(private val context: Context) {
         private val main = Handler(Looper.getMainLooper())
         private val mutableState = MutableStateFlow(ScanState())
@@ -291,6 +295,9 @@ internal class EasyConnBleLink(
             }
             connectAttempts = 1
             apRebuilds = 0
+            // 同一台仪表上并发两条链路会互相拆组（17:17:49 出现「第 2 次」的同时 17:17:51 又冒出「第 1 次」），
+            // 所以每次 start 打一行实例号，日志里一眼能看出是不是两个实例在抢。
+            onLog("亿连 BLE：本轮开始配网 #${instanceId()}（${device.name}）")
             openGatt(recovery = false)
         }
     }
@@ -658,7 +665,16 @@ internal class EasyConnBleLink(
                 // 组还在、还是本机当组主：直接沿用，把现有 ssid/密码下发给仪表，比拆了重建更快更稳。
                 onLog("亿连 P2P：沿用上次会话的组 $ssid（iface=$iface，客户端 ${existing.clientList?.size ?: 0} 个），不拆除，直接下发 (0x52)")
                 groupLease.created(ssid, pwd)
-                onGroupUpdated(existing)
+                // 关键：沿用分支自己把 0x52 发出去。原来只调 onGroupUpdated，它里面任何一道 return
+                // （组信息不全 / 租约 confirm 的接口名比对 / 接口暂时没 IPv4）都会让 0x52 一个字都没发，
+                // 5 秒后又被 677 行当成「未能下发 AP 信息」去拆组重建——2027-01-01 17:16/17:18/17:23 全是这个死循环。
+                val adoptLocal = findLocalIpv4(iface)
+                if (adoptLocal != null) {
+                    armApInfo(ssid, pwd, iface, adoptLocal, "沿用组就绪")
+                } else {
+                    onLog("亿连 P2P：沿用组 $ssid 的接口 $iface 暂时没有 IPv4 地址，等系统分配后再下发 (0x52)")
+                    onGroupUpdated(existing)
+                }
                 // 组里已经有客户端，但「有客户端」≠「就是上次那台仪表」：记住的 IP 必须落在这个组的网段里才算。
                 // 18:00 那几轮白等 12 秒、然后去拆组被 BUSY 挡死；这里只用能证实的同一台仪表，否则照常下发 AP 信息等 0x53。
                 val joined = (existing.clientList?.size ?: 0) > 0
@@ -692,7 +708,7 @@ internal class EasyConnBleLink(
     private fun removeGroupThenRebuild() {
         val manager = p2pManager ?: return
         val channel = p2pChannel ?: return
-        if (groupCleanupRetries >= 3) {
+        if (groupCleanupRetries >= 6) {
             fail("残留的 Wi-Fi Direct 组无法拆除，请关闭再打开手机 Wi-Fi 后重试")
             return
         }
@@ -708,7 +724,9 @@ internal class EasyConnBleLink(
                 }
 
                 override fun onFailure(reason: Int) {
-                    onLog("亿连 P2P：拆除残留组失败 reason=$reason")
+                    // 2 = BUSY：系统里还有没结束的 P2P 操作。BUSY 不等于拆不掉，
+                    // 17:17 那次 BUSY 之后 180ms 组就自己消失了；所以别立刻再拆，先等组真的没了。
+                    onLog("亿连 P2P：拆除残留组失败 reason=$reason${if (reason == WifiP2pManager.BUSY) "（系统忙，先等它收尾）" else ""}")
                     if (!closed) awaitGroupGone(0)
                 }
             })
@@ -727,7 +745,7 @@ internal class EasyConnBleLink(
                 main.postDelayed({ if (!closed) checkThenCreate() }, 400)
                 return@requestGroupInfo
             }
-            if (poll < 12) {
+            if (poll < 20) {
                 main.postDelayed({ if (!closed) awaitGroupGone(poll + 1) }, 600)
                 return@requestGroupInfo
             }
@@ -810,29 +828,54 @@ internal class EasyConnBleLink(
     }
 
     private fun onGroupUpdated(group: WifiP2pGroup) {
-        if (!group.isGroupOwner) return
+        if (!group.isGroupOwner) {
+            if (!apInfoSent) onLog("亿连 P2P：当前组里本机不是组主，暂不下发 (0x52)")
+            return
+        }
         val ssid = group.networkName.orEmpty()
         val pwd = group.passphrase.orEmpty()
         val iface = group.`interface`.orEmpty()
-        if (ssid.isEmpty() || pwd.isEmpty() || iface.isEmpty()) return
-
-        if (!groupLease.confirm(ssid, pwd, iface)) return
-        val local = findLocalIpv4(iface) ?: return
+        if (ssid.isEmpty() || pwd.isEmpty() || iface.isEmpty()) {
+            // 原来这里静默 return，结果「沿用组」分支永远等不到 0x52，5 秒后必然去拆组重建
+            // （2027-01-01 17:16:56、17:18:04、17:23:13 三次都是这样，拆组又撞 BUSY，最后超时）。
+            if (!apInfoSent) {
+                onLog("亿连 P2P：组信息不完整（ssid=${ssid.ifEmpty { "空" }}，口令${if (pwd.isEmpty()) "读不回" else "有"}，iface=${iface.ifEmpty { "空" }}），暂不下发 (0x52)")
+            }
+            return
+        }
+        if (!groupLease.confirm(ssid, pwd, iface)) {
+            if (!apInfoSent) onLog("亿连 P2P：组 $ssid 与本应用落盘租约不一致（本次 iface=$iface），不下发 (0x52)")
+            return
+        }
+        val local = findLocalIpv4(iface)
+        if (local == null) {
+            if (!apInfoSent) onLog("亿连 P2P：接口 $iface 还没有 IPv4 地址，暂不下发 (0x52)")
+            return
+        }
         p2pInterface = iface
         localIp = local
+        armApInfo(ssid, pwd, iface, local, "热点就绪")
+    }
 
-        if (!apInfoSent) {
-            apInfoSent = true
-            apInfoResends = 0
-            lastApSsid = ssid
-            lastApPwd = pwd
-            main.removeCallbacks(groupPollTask)
-            main.removeCallbacks(apInfoWatchdog)
-            main.postDelayed(apInfoWatchdog, 4_000L)
-            onLog("亿连 P2P：热点就绪 ssid=$ssid iface=$iface ip=${local.hostAddress}，通过蓝牙下发 (0x52)")
-            onStatus("已建热点 $ssid，等待仪表连入…", true)
-            enqueueFrame(EasyConnBleProtocol.apInfoFrame(ssid, pwd))
-        }
+    /**
+     * 真正把 0x52（AP 信息）发出去，并把 P2P 接口/本地 IP 记下来。
+     * 「沿用旧组」和「新建组」必须走同一个出口：之前沿用分支依赖 onGroupUpdated 的几道 return，
+     * 只要有一道没过就一个字都不发，5 秒后又被当成「未能下发 AP 信息」去拆组。
+     */
+    private fun armApInfo(ssid: String, pwd: String, iface: String, local: java.net.Inet4Address, why: String) {
+        if (apInfoSent || closed) return
+        apInfoSent = true
+        apInfoResends = 0
+        lastApSsid = ssid
+        lastApPwd = pwd
+        p2pInterface = iface
+        localIp = local
+        main.removeCallbacks(groupPollTask)
+        main.removeCallbacks(apInfoWatchdog)
+        main.postDelayed(apInfoWatchdog, 4_000L)
+        onLog("亿连 P2P：$why ssid=$ssid iface=$iface ip=${local.hostAddress}，通过蓝牙下发 (0x52)")
+        onStatus("已建热点 $ssid，等待仪表连入…", true)
+        enqueueFrame(EasyConnBleProtocol.apInfoFrame(ssid, pwd))
     }
 
     private fun deliverRoute(remoteIpStr: String) {
@@ -1069,6 +1112,7 @@ internal class EasyConnBleLink(
     }
 
     companion object {
+        private val nextInstanceId = java.util.concurrent.atomic.AtomicInteger(1)
         private const val MAX_CONNECT_ATTEMPTS = 3
 
         /** 投屏后蓝牙掉线最多静默重连几次，超过即判定「仪表已断开」并停止投屏。 */

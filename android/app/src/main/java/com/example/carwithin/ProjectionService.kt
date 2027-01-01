@@ -989,6 +989,12 @@ class ProjectionService : Service() {
 
     internal fun connectEasyConnBle(device: EasyConnBleLink.Device) {
         if (!state.value.model.usesEasyConnBle || state.value.connecting || route != null) return
+        // 已经有一条链路且处于已连通状态：不要再起第二条。两条链路会各自拆/建同一个 P2P 组，
+        // 互相把对方刚建好的组拆掉（2027-01-01 17:17:49 与 17:17:51 两次「开始连接」就是这种抢）。
+        if (easyConnBleLink != null && state.value.connected) {
+            record("自动连接：已连通 ${device.name}，本轮不再新建蓝牙连接")
+            return
+        }
         easyConnBleScanner.stop()
         val key = state.value.model.easyConnBleKey
         settings.edit()
