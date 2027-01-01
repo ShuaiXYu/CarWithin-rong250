@@ -181,6 +181,10 @@ internal class EasyConnBleLink(
     private var connectAttempts = 0
     private var reconnectAttempts = 0
     private var silentRecovery = false
+    /** 本轮这一次连接实际用的窗口（毫秒），超时日志按它报，别再写死 6 秒。 */
+    private var attemptWindowMs = CONNECT_TIMEOUT_MS
+    /** true = 这一次走 autoConnect（挂起等广播），用在仪表刚退出会话、广播要缓一会儿才恢复的时候。 */
+    private var attemptAutoConnect = false
     private var p2pManager: WifiP2pManager? = null
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var receiverRegistered = false
@@ -243,7 +247,7 @@ internal class EasyConnBleLink(
         // 单次连接窗口：配网阶段超时就换一次重试，投屏阶段超时就静默恢复通道。
         if (closed) return@Runnable
         val reason = if (silentRecovery) "恢复连接超时 ${RECOVERY_TIMEOUT_MS / 1000}s"
-        else "连接超时 ${CONNECT_TIMEOUT_MS / 1000}s"
+        else "连接超时 ${attemptWindowMs / 1000}s"
         if (routeDelivered) scheduleSilentRecovery(reason) else retryProvisioning(reason)
     }
     private val writeTimeout = Runnable {
@@ -295,6 +299,7 @@ internal class EasyConnBleLink(
             }
             connectAttempts = 1
             apRebuilds = 0
+            attemptAutoConnect = false
             // 同一台仪表上并发两条链路会互相拆组（17:17:49 出现「第 2 次」的同时 17:17:51 又冒出「第 1 次」），
             // 所以每次 start 打一行实例号，日志里一眼能看出是不是两个实例在抢。
             onLog("亿连 BLE：本轮开始配网 #${instanceId()}（${device.name}）")
@@ -329,10 +334,15 @@ internal class EasyConnBleLink(
         }
         // 恢复态不需要 12 秒：仪表就在旁边，5 秒没连上基本就是人走了/仪表断电，早点判，早点停投屏
         // 首连也用 6 秒：12 秒太久了（日志 22:05:30 白等 24 秒才在第三次连上）。
-        main.postDelayed(attemptTimeout, if (recovery) RECOVERY_TIMEOUT_MS else CONNECT_TIMEOUT_MS)
+        attemptWindowMs = when {
+            recovery -> RECOVERY_TIMEOUT_MS
+            attemptAutoConnect -> LONG_CONNECT_TIMEOUT_MS
+            else -> CONNECT_TIMEOUT_MS
+        }
+        main.postDelayed(attemptTimeout, attemptWindowMs)
         try {
             val connection: BluetoothGatt? = bluetooth.getRemoteDevice(device.address)
-                .connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                .connectGatt(context, attemptAutoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
             if (connection == null) {
                 if (recovery) scheduleSilentRecovery("无法发起连接") else fail("无法发起仪表蓝牙连接")
                 return
@@ -367,8 +377,17 @@ internal class EasyConnBleLink(
             return
         }
         connectAttempts++
-        val delay = 1_200L * (connectAttempts - 1)
-        onLog("亿连 BLE：第 ${connectAttempts - 1} 次连接未成功（$reason），${delay}ms 后第 $connectAttempts 次重试")
+        // 前两次照旧快速探（6 秒窗口）：仪表在旁边、只是在忙的时候，拍一下就能连上。
+        // 最后一次换成「退让 5 秒 + autoConnect 挂起 25 秒」：仪表刚退出投屏的那几十秒蓝牙广播是断的，
+        // 直连无论试几次都只会得到「6 秒超时、一次回调都没有」（2027-01-01 17:42:10–17:42:32 三次全空），
+        // autoConnect 会把请求挂在控制器里等广播，仪表一恢复广播就自动连上，不用我们猜时刻。
+        val pending = connectAttempts >= MAX_CONNECT_ATTEMPTS
+        attemptAutoConnect = pending
+        val delay = if (pending) BACKOFF_BEFORE_PENDING_MS else 1_200L * (connectAttempts - 1)
+        onLog(
+            "亿连 BLE：第 ${connectAttempts - 1} 次连接未成功（$reason），${delay}ms 后第 $connectAttempts 次重试" +
+                if (pending) "（改为挂起等待仪表广播，窗口 ${LONG_CONNECT_TIMEOUT_MS / 1000} 秒）" else "",
+        )
         main.postDelayed({ if (!closed && !routeDelivered) openGatt(recovery = false) }, delay)
     }
 
@@ -1123,6 +1142,10 @@ internal class EasyConnBleLink(
 
         /** 配网态单次连接窗口：12 秒太久，三次重试要白等 36 秒，压到 6 秒。 */
         private const val CONNECT_TIMEOUT_MS = 6_000L
+        /** 最后一次「挂起等广播」用的窗口：仪表退出投屏后要过几十秒才重新可连，短窗口必然白试。 */
+        private const val LONG_CONNECT_TIMEOUT_MS = 25_000L
+        /** 换挂起模式之前先退让一下，别在仪表还在收尾会话时把连接请求砸上去。 */
+        private const val BACKOFF_BEFORE_PENDING_MS = 5_000L
 
         /** 投屏期间的 BLE 保活间隔：4 秒实测仍会被仪表的 supervision timeout 判掉，压到 2 秒。 */
         private const val BLE_KEEP_ALIVE_MS = 2_000L
