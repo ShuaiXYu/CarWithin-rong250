@@ -43,14 +43,25 @@ internal class GroupLease(context: Context? = null) {
 
     fun owns(ssid: String?, password: String?, device: String?): Boolean {
         if (ssid.isNullOrBlank()) return false
-        // 有些 ROM 从 requestGroupInfo 读不回组主口令（返回空串），此时靠「组名」认：
-        // 组名是本应用随机生成并落盘的串，不是靠 DIRECT-EC- 前缀猜。
-        if (password.isNullOrBlank()) return ownsByName(ssid, device)
+        // 组名是本应用随机生成并落盘的串，不是靠 DIRECT-EC- 前缀猜——所以只要「组名在我们自己的租约里」
+        // 就算自己建的。口令和接口名都不再作为否定条件：有些 ROM 读回的口令是空或与落盘不一致，
+        // 接口名（p2p-wlan0-0 / -1）每次建组都会变。2027-01-01 17:05–17:08 就是因为这两条把自己刚建的
+        // DIRECT-EC-1251 判成「别人的组」，于是每次都 fail「已有其他 Wi-Fi Direct 连接」。
+        return ownership(ssid, password, device) != Ownership.UNKNOWN_NAME
+    }
+
+    /** 归属判定的细分原因，供日志说明用。 */
+    enum class Ownership { OWN, OWN_PASSWORD_MISMATCH, UNKNOWN_NAME }
+
+    fun ownership(ssid: String?, password: String?, device: String?): Ownership {
+        if (ssid.isNullOrBlank()) return Ownership.UNKNOWN_NAME
+        val nameKnown = (created && name == ssid) || parse().any { it.first == ssid }
+        if (!nameKnown) return Ownership.UNKNOWN_NAME
+        if (password.isNullOrBlank()) return Ownership.OWN
         val digest = hash(password)
-        if (created && name == ssid && secretHash == digest && (iface == null || device.isNullOrBlank() || iface == device)) {
-            return true
-        }
-        return historical(ssid, digest, device)
+        val secretMatches = (created && name == ssid && secretHash == digest) ||
+            parse().any { it.first == ssid && it.second == digest }
+        return if (secretMatches) Ownership.OWN else Ownership.OWN_PASSWORD_MISMATCH
     }
 
     /** 只按组名 + 接口核对，用于口令读不回来的 ROM。 */

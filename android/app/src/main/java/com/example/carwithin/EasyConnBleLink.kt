@@ -418,6 +418,9 @@ internal class EasyConnBleLink(
                 return@onMain
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                // 连接已经建立，就把单次连接窗口撤掉。原来没撤：回调比超时早到 55ms 也会被
+                // attemptTimeout 判成「连接超时」，然后重试把一条好链路拆了（2027-01-01 17:08:08 就是这样）。
+                main.removeCallbacks(attemptTimeout)
                 if (silentRecovery) {
                     onLog("亿连 BLE：恢复连接已建立，正在发现服务")
                     if (!g.discoverServices()) scheduleSilentRecovery("无法发现服务")
@@ -603,8 +606,10 @@ internal class EasyConnBleLink(
             // 只认「本应用自己建的组」：内存租约 + 重启后落盘的历史租约。
             // 不能因为组名像 DIRECT-EC- 就认领 —— 手机作为客户端时也可能看到空的 clientList，
             // 据此拆除会打断原厂应用或其他车辆的连接（PR #436 review 第 1 点）。
-            val ours = existing.isGroupOwner &&
-                groupLease.owns(existing.networkName, existing.passphrase, existing.`interface`)
+            val ownership = if (existing.isGroupOwner)
+                groupLease.ownership(existing.networkName, existing.passphrase, existing.`interface`)
+            else GroupLease.Ownership.UNKNOWN_NAME
+            val ours = ownership != GroupLease.Ownership.UNKNOWN_NAME
             if (!ours) {
                 val foreignSsid = existing.networkName.orEmpty()
                 val foreignClients = existing.clientList?.size ?: 0
@@ -617,6 +622,11 @@ internal class EasyConnBleLink(
             val ssid = existing.networkName.orEmpty()
             val pwd = existing.passphrase.orEmpty()
             val iface = existing.`interface`.orEmpty()
+            if (ownership == GroupLease.Ownership.OWN_PASSWORD_MISMATCH) {
+                // 名字是我们建过的，但读回的口令和落盘指纹不一致：按自己的组处理（下面整组拆掉重建），
+                // 但把差异写进日志，别让后来的人以为这是别人的组。
+                onLog("亿连 P2P：组 $ssid 是本应用建过的（口令与落盘不一致，仪表侧可能重建过），本轮拆掉重建")
+            }
             if (forceRebuild) {
                 // 上一轮是 No route to host（仪表已离开该组）死的：这个组留着只会再骗一次 0x53，直接拆掉重建。
                 onLog("亿连 P2P：上次会话路由已丢失（No route to host），不沿用旧组 $ssid，直接拆除重建")
